@@ -21,34 +21,48 @@ public sealed class AuditResult
 
 public sealed class DfaMatcher
 {
-    private volatile DfaState _activeState;
+    private DfaState _activeBuffer;
+    private DfaState _loadingBuffer;
     private int _wordCount;
+    private int _version;
 
     public DfaMatcher()
     {
-        var state = new DfaState();
-        state.Root = state;
-        _activeState = state;
+        var root = new DfaState { Root = null! };
+        root.Root = root;
+        _activeBuffer = root;
+        _loadingBuffer = root;
     }
 
     public int WordCount => _wordCount;
 
-    public DfaMatcher LoadWords(IEnumerable<string> words)
+    public int Version => _version;
+
+    public void LoadWords(IEnumerable<string> words)
     {
         var wordList = words.Where(w => !string.IsNullOrEmpty(w)).ToList();
-        var state = DfaBuilder.Build(wordList, out _wordCount);
-        state.Root = state;
-        _activeState = state;
-        return this;
+        var newRoot = DfaBuilder.Build(wordList, out var count);
+        newRoot.Root = newRoot;
+
+        _loadingBuffer = newRoot;
+        Interlocked.Exchange(ref _wordCount, count);
+        Interlocked.Increment(ref _version);
+
+        _activeBuffer = newRoot;
     }
 
-    public DfaMatcher LoadFile(string filePath, System.Text.Encoding? encoding = null)
+    public void Reload(IEnumerable<string> words)
+    {
+        LoadWords(words);
+    }
+
+    public void LoadFile(string filePath, System.Text.Encoding? encoding = null)
     {
         var lines = System.IO.File.ReadAllLines(filePath, encoding ?? System.Text.Encoding.UTF8);
-        return LoadWords(lines);
+        LoadWords(lines);
     }
 
-    public DfaMatcher LoadDirectory(string directoryPath, string pattern = "*.txt", System.Text.Encoding? encoding = null)
+    public void LoadDirectory(string directoryPath, string pattern = "*.txt", System.Text.Encoding? encoding = null)
     {
         var allWords = new List<string>();
         foreach (var file in System.IO.Directory.EnumerateFiles(directoryPath, pattern, System.IO.SearchOption.AllDirectories))
@@ -56,31 +70,21 @@ public sealed class DfaMatcher
             var lines = System.IO.File.ReadAllLines(file, encoding ?? System.Text.Encoding.UTF8);
             allWords.AddRange(lines.Where(l => !string.IsNullOrEmpty(l)));
         }
-        return LoadWords(allWords);
-    }
-
-    public void Reload(IEnumerable<string> words)
-    {
-        var wordList = words.Where(w => !string.IsNullOrEmpty(w)).ToList();
-        var newState = DfaBuilder.Build(wordList, out var count);
-        newState.Root = newState;
-        _activeState = newState;
-        _wordCount = count;
+        LoadWords(allWords);
     }
 
     public AuditResult Audit(string text)
     {
         if (string.IsNullOrEmpty(text)) return new AuditResult();
 
-        var state = _activeState;
+        var state = _activeBuffer;
         var result = new AuditResult();
 
         for (int i = 0; i < text.Length; i++)
         {
             var ch = text[i];
-            DfaState? next;
 
-            if (state.Children.TryGetValue(ch, out next))
+            if (state.Children.TryGetValue(ch, out var next))
             {
                 state = next;
             }
@@ -92,9 +96,9 @@ public sealed class DfaMatcher
                     fail = fail.Fail;
                 }
 
-                if (fail is not null)
+                if (fail is not null && next is not null)
                 {
-                    state = next!;
+                    state = next;
                 }
                 else
                 {
@@ -125,9 +129,9 @@ public sealed class DfaMatcher
         if (!result.HasViolation) return text;
 
         var chars = text.ToCharArray();
-        foreach (var violation in result.Violations)
+        foreach (var v in result.Violations)
         {
-            for (int i = violation.Start; i <= violation.End && i < chars.Length; i++)
+            for (int i = v.Start; i <= v.End && i < chars.Length; i++)
                 chars[i] = '*';
         }
 
@@ -142,9 +146,11 @@ public sealed class DfaMatcher
 
     public void Reset()
     {
-        var state = new DfaState();
-        state.Root = state;
-        _activeState = state;
-        _wordCount = 0;
+        var root = new DfaState { Root = null! };
+        root.Root = root;
+        _activeBuffer = root;
+        _loadingBuffer = root;
+        Interlocked.Exchange(ref _wordCount, 0);
+        Interlocked.Increment(ref _version);
     }
 }
